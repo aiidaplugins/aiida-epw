@@ -26,6 +26,9 @@ Currently, `aiida-epw` supports the following workflows:
 - [`EpwPrepWorkChain`](src/aiida_epw/workflows/prep.py) contains the work chain used to perform EPW coarse grid Fourier transform to real-space
 - [`EpwBaseWorkChain`](src/aiida_epw/workflows/base.py) contains base work chain to define momentum grids, validate inputs etc
 - [`SuperConWorkChain`](src/aiida_epw/workflows/supercon.py) contains a work chain to compute superconductivity properties. See [M. Bercx et al., PRX Energy 4, 033012 (2025)](https://journals.aps.org/prxenergy/abstract/10.1103/sb28-fjc9) for more information.
+  The workflow reports `Tc_iso` at an isolated sample equal to +1 or by interpolating a downward crossing of +1 between adjacent, positive eigenvalues in temperature order.
+  If the crossing is unresolved, exit status 405 preserves `max_eigenvalue`, `a2f` and `parameters` for inspection and omits `Tc_iso`.
+  Check the sampled temperature range and resolution. A jump to a negative eigenvalue near the crossing also warrants checking which mode the eigensolver followed.
 - [`MobilityWorkChain`](src/aiida_epw/workflows/mobility.py) contains a work chain to compute carrier transport properties.
 
 

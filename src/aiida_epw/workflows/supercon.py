@@ -1,16 +1,17 @@
 """Work chain for computing the critical temperature based on an `EpwWorkChain`."""
 
-from scipy.interpolate import interp1d
+from math import isfinite
 
 from aiida import orm
 from aiida.common import AttributeDict
-from aiida.engine import WorkChain, while_, if_, append_
+from aiida.engine import ExitCode, WorkChain, while_, if_, append_
 
 from aiida_quantumespresso.workflows.protocols.utils import ProtocolMixin
 
 from aiida_epw.calculations.epw import serialize_restart_type
 from aiida_epw.workflows.base import EpwBaseWorkChain
 from aiida_epw.data import A2fData
+from aiida_epw.tools.calculators import _calculate_iso_tc
 
 from aiida.engine import calcfunction
 
@@ -37,12 +38,14 @@ def split_list(list_node: orm.List) -> dict:
 
 
 @calcfunction
-def calculate_tc(max_eigenvalue: orm.XyData) -> orm.Float:
-    me_array = max_eigenvalue.get_array("max_eigenvalue")
-    try:
-        return orm.Float(float(interp1d(me_array[:, 1], me_array[:, 0])(1.0)))
-    except ValueError:
-        return orm.Float(40.0)
+def calculate_tc(max_eigenvalue: orm.XyData) -> orm.Float | ExitCode:
+    """Only report a Tc supported by the sampled eigenvalues."""
+    tc = _calculate_iso_tc(
+        max_eigenvalue.get_array("max_eigenvalue"), require_bracket=True
+    )
+    if not isfinite(tc):
+        return ExitCode(405, "No unique positive crossing of unity in the EPW scan.")
+    return orm.Float(tc)
 
 
 class SuperConWorkChain(ProtocolMixin, WorkChain):
@@ -218,6 +221,11 @@ class SuperConWorkChain(ProtocolMixin, WorkChain):
             404,
             "ERROR_SUB_PROCESS_EPW_ANISO",
             message="The anisotropic `EpwBaseWorkChain` sub process failed",
+        )
+        spec.exit_code(
+            405,
+            "ERROR_UNRESOLVED_TC",
+            message="Cannot determine Tc_iso. Inspect max_eigenvalue for a missing or ambiguous crossing of +1.",
         )
 
     @classmethod
@@ -528,11 +536,15 @@ class SuperConWorkChain(ProtocolMixin, WorkChain):
             return self.exit_codes.ERROR_SUB_PROCESS_EPW_ANISO
 
     def results(self):
-        """TODO"""
-        self.out("Tc_iso", calculate_tc(self.ctx.final_epw_iso.outputs.max_eigenvalue))
-        self.out("parameters", self.ctx.final_epw_iso.outputs.output_parameters)
-        self.out("max_eigenvalue", self.ctx.final_epw_iso.outputs.max_eigenvalue)
-        self.out("a2f", self.ctx.final_epw_iso.outputs.a2f)
+        """Retain the EPW outputs even if the scan does not resolve Tc."""
+        outputs = self.ctx.final_epw_iso.outputs
+        self.out("parameters", outputs.output_parameters)
+        self.out("max_eigenvalue", outputs.max_eigenvalue)
+        self.out("a2f", outputs.a2f)
+        tc, node = calculate_tc.run_get_node(outputs.max_eigenvalue)
+        if not node.is_finished_ok:
+            return self.exit_codes.ERROR_UNRESOLVED_TC
+        self.out("Tc_iso", tc)
 
     def on_terminated(self):
         """Clean the working directories of all child calculations if `clean_workdir=True` in the inputs."""
