@@ -390,21 +390,67 @@ def test_epw_stages_nscf_parent_output_folder(
     generate_inputs_epw,
     generate_remote_data,
 ):
-    """Test that the NSCF parent contributes the QE output directory by copy."""
+    """Test that the NSCF parent stages save, xml, wfc*, and hubnoS* into out/."""
     parent_folder = generate_remote_data(
         fixture_localhost, "/remote/nscf", "quantumespresso.pw"
     )
-    inputs = generate_inputs_epw(parent_folder_nscf=parent_folder)
+    nscf_out = Path(
+        parent_folder.get_remote_path(), PwCalculation._OUTPUT_SUBFOLDER
+    ).as_posix()
 
-    calc_info = generate_calc_job(fixture_sandbox, "epw.epw", inputs)
+    expected_entries = {
+        (
+            parent_folder.computer.uuid,
+            Path(nscf_out, "aiida.save").as_posix(),
+            Path(EpwCalculation._OUTPUT_SUBFOLDER, "aiida.save").as_posix(),
+        ),
+        (
+            parent_folder.computer.uuid,
+            Path(nscf_out, "aiida.xml").as_posix(),
+            Path(EpwCalculation._OUTPUT_SUBFOLDER, "aiida.xml").as_posix(),
+        ),
+        (
+            parent_folder.computer.uuid,
+            Path(nscf_out, "aiida.wfc*").as_posix(),
+            EpwCalculation._OUTPUT_SUBFOLDER,
+        ),
+    }
 
+    # 1. Default (symlink mode when PARENT_FOLDER_SYMLINK is not specified)
+    inputs_default = generate_inputs_epw(parent_folder_nscf=parent_folder)
+    calc_info_default = generate_calc_job(fixture_sandbox, "epw.epw", inputs_default)
+
+    assert expected_entries.issubset(set(calc_info_default.remote_symlink_list))
     assert (
         parent_folder.computer.uuid,
-        Path(
-            parent_folder.get_remote_path(), PwCalculation._OUTPUT_SUBFOLDER
-        ).as_posix(),
+        nscf_out,
         EpwCalculation._OUTPUT_SUBFOLDER,
-    ) in calc_info.remote_copy_list
+    ) not in calc_info_default.remote_symlink_list
+
+    # 2. Explicit copy mode
+    inputs_copy = generate_inputs_epw(
+        parent_folder_nscf=parent_folder,
+        settings=orm.Dict({"PARENT_FOLDER_SYMLINK": False}),
+    )
+    calc_info_copy = generate_calc_job(fixture_sandbox, "epw.epw", inputs_copy)
+    assert expected_entries.issubset(set(calc_info_copy.remote_copy_list))
+
+    # 3. Symlink mode with USE_HUBBARD_U
+    inputs_hubbard = generate_inputs_epw(
+        parent_folder_nscf=parent_folder,
+        settings=orm.Dict({"USE_HUBBARD_U": True}),
+    )
+    calc_info_hubbard = generate_calc_job(fixture_sandbox, "epw.epw", inputs_hubbard)
+
+    expected_hubbard = expected_entries | {
+        (
+            parent_folder.computer.uuid,
+            Path(nscf_out, "aiida.hubnoS*").as_posix(),
+            EpwCalculation._OUTPUT_SUBFOLDER,
+        )
+    }
+    assert expected_hubbard.issubset(set(calc_info_hubbard.remote_symlink_list))
+    assert not expected_hubbard.intersection(set(calc_info_hubbard.remote_copy_list))
 
 
 def test_epw_stages_chk_parent_into_requested_transport_list(
@@ -418,7 +464,7 @@ def test_epw_stages_chk_parent_into_requested_transport_list(
     parent_folder = generate_remote_data(fixture_localhost, "/remote/chk")
     inputs = generate_inputs_epw(
         parent_folder_chk=parent_folder,
-        settings=orm.Dict({"PARENT_FOLDER_SYMLINK": True}),
+        settings=orm.Dict({"PARENT_FOLDER_SYMLINK": False}),
     )
 
     calc_info = generate_calc_job(fixture_sandbox, "epw.epw", inputs)
@@ -441,53 +487,115 @@ def test_epw_stages_chk_parent_into_requested_transport_list(
         ),
     }
 
-    assert expected.issubset(set(calc_info.remote_symlink_list))
-    assert not expected.intersection(set(calc_info.remote_copy_list))
+    assert expected.issubset(set(calc_info.remote_copy_list))
+    assert not expected.intersection(set(calc_info.remote_symlink_list))
 
 
-def test_epw_stages_epw_restart_files_without_copying_epmatwp(
+def test_epw_stages_from_epb(
     fixture_sandbox,
     fixture_localhost,
     generate_calc_job,
     generate_inputs_epw,
     generate_remote_data,
 ):
-    """Test that EPW restart staging links the large `epmatwp` file and copies metadata files."""
+    """Test that FROM_EPB stages prefix.epb*, save folder, and prefix.ukk."""
     parent_folder = generate_remote_data(fixture_localhost, "/remote/epw")
     inputs = generate_inputs_epw(
-        restart_type=RestartType.EPWREAD,
-        parameters={"INPUTEPW": {}},
+        restart_type=RestartType.FROM_EPB,
         parent_folder_epw=parent_folder,
     )
 
     calc_info = generate_calc_job(fixture_sandbox, "epw.epw", inputs)
+    symlinked = [(entry[1], entry[2]) for entry in calc_info.remote_symlink_list]
 
     assert (
-        parent_folder.computer.uuid,
-        Path(
-            parent_folder.get_remote_path(),
-            f"{EpwCalculation._OUTPUT_SUBFOLDER}/{EpwCalculation._PREFIX}.epmatwp",
-        ).as_posix(),
-        Path(
-            f"{EpwCalculation._OUTPUT_SUBFOLDER}/{EpwCalculation._PREFIX}.epmatwp"
-        ).as_posix(),
-    ) in calc_info.remote_symlink_list
+        Path(parent_folder.get_remote_path(), "aiida.epb*").as_posix(),
+        ".",
+    ) in symlinked
+    assert (
+        Path(parent_folder.get_remote_path(), "save").as_posix(),
+        "save",
+    ) in symlinked
+    assert (
+        Path(parent_folder.get_remote_path(), "aiida.ukk").as_posix(),
+        "aiida.ukk",
+    ) in symlinked
 
-    expected_copied = {
-        "crystal.fmt",
-        "epwdata.fmt",
-        "vmedata.fmt",
-        "dmedata.fmt",
+
+def test_epw_stages_from_epmatwp(
+    fixture_sandbox,
+    fixture_localhost,
+    generate_calc_job,
+    generate_inputs_epw,
+    generate_remote_data,
+):
+    """Test that FROM_EPMATWP / EPHWRITE stages all required EPW metadata files, out, and save."""
+    parent_folder = generate_remote_data(fixture_localhost, "/remote/epw")
+    inputs = generate_inputs_epw(
+        restart_type=RestartType.FROM_EPMATWP,
+        parameters={"INPUTEPW": {"eliashberg": True}},
+        parent_folder_epw=parent_folder,
+    )
+
+    calc_info = generate_calc_job(fixture_sandbox, "epw.epw", inputs)
+    symlink_targets = {entry[2] for entry in calc_info.remote_symlink_list}
+
+    expected_symlinked = {
+        "aiida.bvec",
         "aiida.kgmap",
         "aiida.kmap",
-        "aiida.ukk",
         "aiida.mmn",
-        "aiida.bvec",
+        "aiida.ukk",
+        "crystal.fmt",
+        "dmedata.fmt",
+        "epwdata.fmt",
+        "out/aiida.epmatwp",
+        "save",
+        "selecq.fmt",
+        "vmedata.fmt",
     }
-    copied_targets = {entry[2] for entry in calc_info.remote_copy_list}
-    assert expected_copied.issubset(copied_targets)
-    assert EpwCalculation._OUTPUT_SUBFOLDER not in copied_targets
-    assert Path(EpwCalculation._OUTPUT_SUBFOLDER).as_posix() not in copied_targets
+    assert expected_symlinked.issubset(symlink_targets)
+    assert "out" not in symlink_targets
+
+
+def test_epw_stages_from_eph(
+    fixture_sandbox,
+    fixture_localhost,
+    generate_calc_job,
+    generate_inputs_epw,
+    generate_remote_data,
+):
+    """Test that FROM_EPH stages out/prefix.ephmat and prefix.a2f."""
+    parent_folder = generate_remote_data(fixture_localhost, "/remote/epw")
+    inputs = generate_inputs_epw(
+        restart_type=RestartType.FROM_EPH,
+        parent_folder_epw=parent_folder,
+    )
+
+    calc_info = generate_calc_job(fixture_sandbox, "epw.epw", inputs)
+    symlinked = [(entry[1], entry[2]) for entry in calc_info.remote_symlink_list]
+
+    assert (
+        Path(parent_folder.get_remote_path(), "crystal.fmt").as_posix(),
+        "crystal.fmt",
+    ) in symlinked
+    assert (
+        Path(parent_folder.get_remote_path(), "out/aiida.ephmat").as_posix(),
+        "out/aiida.ephmat",
+    ) in symlinked
+    assert (
+        Path(parent_folder.get_remote_path(), "out/aiida.dos").as_posix(),
+        "out/aiida.dos",
+    ) in symlinked
+    assert (
+        Path(parent_folder.get_remote_path(), "aiida.a2f").as_posix(),
+        "aiida.a2f",
+    ) in symlinked
+    assert (
+        Path(parent_folder.get_remote_path(), "selecq.fmt").as_posix(),
+        "selecq.fmt",
+    ) in symlinked
+    assert len(calc_info.remote_symlink_list) == 5
 
 
 def test_epw_stages_ph_stash_folder_by_target_basepath(
@@ -506,7 +614,7 @@ def test_epw_stages_ph_stash_folder_by_target_basepath(
 
     inputs = generate_inputs_epw(
         parent_folder_ph=parent_folder,
-        settings=orm.Dict({"NUMBER_OF_QPOINTS": 1}),
+        settings=orm.Dict({"NUMBER_OF_QPOINTS": 1, "PARENT_FOLDER_SYMLINK": True}),
     )
 
     calc_info = generate_calc_job(fixture_sandbox, "epw.epw", inputs)
@@ -516,8 +624,9 @@ def test_epw_stages_ph_stash_folder_by_target_basepath(
         Path(
             "/stash/ph", PhCalculation._OUTPUT_SUBFOLDER, "_ph0", "aiida.phsave"
         ).as_posix(),
-        "save",
+        Path("save", "aiida.phsave").as_posix(),
     ) in calc_info.remote_copy_list
+    assert not calc_info.remote_symlink_list
 
 
 def test_epw_eliashberg_parameters(
@@ -570,24 +679,34 @@ def test_epw_eliashberg_parameters_continuation_none(
     ("restart_type", "parameters", "expected_entries"),
     [
         (
-            RestartType.NONE,
+            RestartType.FROM_SCRATCH,
             {},
             ("epwread = .false.", "epwwrite = .true.", "epbwrite = .true."),
         ),
         (
-            RestartType.EPHWRITE_RESTART,
+            RestartType.FROM_EPB,
             {},
-            ("epwread = .true.", "restart = .true.", "ephwrite = .true."),
+            ("epbread = .true.", "epbwrite = .false.", "epwwrite = .true."),
         ),
         (
-            RestartType.EPHREAD,
-            {"scattering": True},
-            ("epwread = .true.", "ep_coupling = .false.", "epmatkqread = .true."),
-        ),
-        (
-            RestartType.EPWREAD,
+            RestartType.FROM_EPMATWP,
             {},
             ("epwread = .true.", "epwwrite = .false.", "epbwrite = .false."),
+        ),
+        (
+            RestartType.EPHWRITE,
+            {},
+            (
+                "epwread = .true.",
+                "ep_coupling = .true.",
+                "elph = .true.",
+                "ephwrite = .true.",
+            ),
+        ),
+        (
+            RestartType.FROM_EPH,
+            {},
+            ("epwread = .true.", "ep_coupling = .false.", "elph = .false."),
         ),
     ],
 )
@@ -607,7 +726,7 @@ def test_epw_restart_type_parameter(
         parameters={"INPUTEPW": parameters},
         **(
             {}
-            if restart_type is RestartType.NONE
+            if restart_type is RestartType.FROM_SCRATCH
             else {
                 "parent_folder_epw": generate_remote_data(
                     fixture_localhost, "/remote/epw"
@@ -621,3 +740,30 @@ def test_epw_restart_type_parameter(
 
     for entry in expected_entries:
         assert entry in input_contents
+
+
+def test_epw_parent_folder_without_restart_type(
+    fixture_sandbox,
+    fixture_localhost,
+    generate_calc_job,
+    generate_inputs_epw,
+    generate_remote_data,
+):
+    """Test that parent_folder_epw can be provided without specifying restart_type."""
+    inputs = generate_inputs_epw(
+        parameters={
+            "INPUTEPW": {
+                "epwread": True,
+                "elph": False,
+                "ep_coupling": False,
+            }
+        },
+        parent_folder_epw=generate_remote_data(fixture_localhost, "/remote/epw"),
+    )
+
+    calc_info = generate_calc_job(fixture_sandbox, "epw.epw", inputs)
+    input_contents = Path(fixture_sandbox.abspath, "aiida.in").read_text()
+
+    assert "epwread = .true." in input_contents
+    assert "elph = .false." in input_contents
+    assert not any("/remote/epw" in entry[1] for entry in calc_info.remote_copy_list)
