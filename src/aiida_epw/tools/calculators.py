@@ -2,7 +2,7 @@
 
 import numpy
 from aiida import orm
-from aiida.engine import calcfunction
+from aiida.engine import ExitCode, calcfunction
 from numpy.typing import ArrayLike
 from scipy.interpolate import interp1d
 
@@ -40,33 +40,65 @@ def calculate_lambda_omega(frequency: ArrayLike, spectrum: ArrayLike) -> tuple:
     return lambda_, omega_log
 
 
-def _calculate_iso_tc(max_eigenvalue, allow_extrapolation=False):
-    """Calculate the isotropic critical temperature Tc from the linearized Eliashberg equations."""
-    if max_eigenvalue[:, 1].max() < 1.0:
+def _calculate_iso_tc(
+    max_eigenvalue, allow_extrapolation=False, *, require_bracket=False
+):
+    """Find a unique downward crossing of +1 in temperature order.
+
+    Keep the analysis helper's zero convention for a scan entirely below
+    unity. The workflow requires an observed crossing instead. Unresolved
+    estimates are NaN here and must not be stored as AiiDA floats.
+    """
+    data = numpy.asarray(max_eigenvalue, dtype=float)
+    if (
+        data.ndim != 2
+        or data.shape[1] != 2
+        or not len(data)
+        or not numpy.isfinite(data).all()
+    ):
+        return numpy.nan
+    temperatures, values = data[numpy.argsort(data[:, 0])].T
+    if numpy.any(numpy.diff(temperatures) <= 0):
+        return numpy.nan
+    if values.max() < 1.0 and not require_bracket:
         return 0.0
-    elif max_eigenvalue[:, 1].min() > 1.0:
-        if allow_extrapolation:
+    if values.min() > 1.0:
+        if allow_extrapolation and not require_bracket:
             print(
                 "This Tc is estimated from the extrapolation of the max eigenvalues. Please check whether it's reliable."
             )
             f_extrapolate = interp1d(
-                max_eigenvalue[:, 1],
-                max_eigenvalue[:, 0],
+                values,
+                temperatures,
                 kind="linear",  # Can be 'linear', 'quadratic', etc. for interpolation
                 bounds_error=False,  # Do not raise an error for out-of-bounds values
                 fill_value="extrapolate",  # Extrapolate using a line from the last two points
             )
             return float(f_extrapolate(1.0))
-        else:
-            return numpy.nan
-    else:
-        return float(interp1d(max_eigenvalue[:, 1], max_eigenvalue[:, 0])(1.0))
+        return numpy.nan
+
+    # A power iteration can switch to a large negative eigenvalue. Sorting
+    # by eigenvalue would bridge unrelated temperatures across that switch.
+    j = int(numpy.flatnonzero(values <= 1.0)[0])
+    if numpy.any(values[j + 1 :] >= 1.0):
+        return numpy.nan
+    if values[j] == 1.0:
+        return float(temperatures[j])
+    if j == 0 or values[j] <= 0:
+        return numpy.nan
+    fraction = (values[j - 1] - 1.0) / (values[j - 1] - values[j])
+    return float(
+        temperatures[j - 1] + fraction * (temperatures[j] - temperatures[j - 1])
+    )
 
 
 @calcfunction
-def calculate_iso_tc(max_eigenvalue: orm.XyData) -> orm.Float:
+def calculate_iso_tc(max_eigenvalue: orm.XyData) -> orm.Float | ExitCode:
     """Calculate the isotropic critical temperature Tc from the linearized Eliashberg equations."""
-    return orm.Float(_calculate_iso_tc(max_eigenvalue.get_array("max_eigenvalue")))
+    tc = _calculate_iso_tc(max_eigenvalue.get_array("max_eigenvalue"))
+    if not numpy.isfinite(tc):
+        return ExitCode(405, "Cannot resolve a unique isotropic Tc.")
+    return orm.Float(tc)
 
 
 # This function is taken from https://www.sciencedirect.com/science/article/pii/S0010465516302260 eq.81
