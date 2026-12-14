@@ -98,7 +98,8 @@ class SuperConWorkChain(ProtocolMixin, WorkChain):
             required=False,
             help=(
                 "Stopping threshold for the Allen-Dynes critical temperature: the loop "
-                "stops when consecutive values differ by less than this amount."
+                "stops when consecutive values differ by less than this amount. "
+                "If omitted, proceed after the first successful interpolation."
             ),
         )
         spec.input(
@@ -343,6 +344,12 @@ class SuperConWorkChain(ProtocolMixin, WorkChain):
         else:
             self.ctx.interpolation_list = [intp]
 
+        if (
+            "convergence_threshold" not in self.inputs
+            and not self.ctx.interpolation_list
+        ):
+            return self.exit_codes.ERROR_SUB_PROCESS_EPW_INTERP
+
         self.ctx.interpolation_list.sort()
         self.ctx.iteration = 0
         self.ctx.final_interp = None
@@ -382,10 +389,8 @@ class SuperConWorkChain(ProtocolMixin, WorkChain):
                     "Allen-Dynes Tc is not converged, "
                     "but will run the subsequent isotropic and anisotropic workchains as required."
                 )
-        else:
-            self.report(
-                "No `convergence_threshold` input was provided, convergence automatically achieved."
-            )
+        elif self.ctx.get("epw_interp"):
+            # The final calculations need a restart folder even without a convergence test.
             self.ctx.is_converged = True
 
         return len(self.ctx.interpolation_list) > 0 and not self.ctx.is_converged
@@ -430,6 +435,11 @@ class SuperConWorkChain(ProtocolMixin, WorkChain):
                 f"EpwBaseWorkChain<{workchain.pk}> failed with exit status {workchain.exit_status}"
             )
             self.ctx.epw_interp.pop()
+            if (
+                "convergence_threshold" not in self.inputs
+                and not self.ctx.interpolation_list
+            ):
+                return self.exit_codes.ERROR_SUB_PROCESS_EPW_INTERP
         else:
             try:
                 self.report(
